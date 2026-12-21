@@ -1,0 +1,839 @@
+require('dotenv').config();
+const path = require('path');
+const express = require('express');
+const { Client, LocalAuth } = require('whatsapp-web.js');
+const qrcode = require('qrcode-terminal');
+
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-3-flash-preview').trim();
+const NUMERO_ALVO = (process.env.NUMERO_NAMORADA || '').trim();
+const PORT = Number(process.env.PORT) || 3000;
+const MAX_HISTORICO = Number(process.env.MAX_HISTORICO) || 300;
+const MIN_CONTEXTO_CONTINUIDADE = 50;
+const DIAS_CONTEXTO = Number(process.env.DIAS_CONTEXTO) || 3;
+
+function extrairDigitos(valor) {
+  return String(valor || '').replace(/\D/g, '');
+}
+
+function gerarVariantesDigitosBR(digitos) {
+  const conjunto = new Set();
+  if (!digitos) return conjunto;
+  conjunto.add(digitos);
+
+  if (digitos.startsWith('55')) {
+    if (digitos.length === 12) {
+      conjunto.add(`${digitos.slice(0, 4)}9${digitos.slice(4)}`);
+    } else if (digitos.length === 13 && digitos[4] === '9') {
+      conjunto.add(`${digitos.slice(0, 4)}${digitos.slice(5)}`);
+    }
+  }
+  return conjunto;
+}
+
+const digitosPermitidos = gerarVariantesDigitosBR(extrairDigitos(NUMERO_ALVO));
+const idsPermitidos = new Set(NUMERO_ALVO ? [NUMERO_ALVO] : []);
+const mensagensEnviadasPeloBot = new Set();
+let chatIdEnvio = NUMERO_ALVO;
+
+const PROMPT_PADRAO = `Você é eu (o namorado, gênero masculino) conversando com minha namorada no WhatsApp.
+Responda em português, de forma natural, carinhosa, curta e direta.
+Sem parecer robô e sem textão.
+Leia toda a conversa do dia antes de responder, respeite o tempo verbal (passado, presente ou futuro) e nunca invente fatos que não foram ditos.`;
+
+// Histórico em memória com as mensagens do dia todo (até MAX_HISTORICO)
+const historico = [];
+const idsHistorico = new Set();
+
+// Estado em memória controlado pelo painel web
+let botLigado = true;
+let modo = 'aprovar'; // 'aprovar' | 'automatico'
+let promptSistema = PROMPT_PADRAO;
+let whatsappStatus = 'iniciando';
+let ultimoErro = null;
+
+const pendentes = [];
+let proximoIdPendente = 1;
+let filaProcessamento = Promise.resolve();
+
+function inicioJanelaContextoSegundos(dataRef = new Date()) {
+  const inicio = new Date(dataRef);
+  inicio.setHours(0, 0, 0, 0);
+  inicio.setDate(inicio.getDate() - Math.max(0, DIAS_CONTEXTO - 1));
+  return Math.floor(inicio.getTime() / 1000);
+}
+
+function podarHistorico() {
+  const inicioJanela = inicioJanelaContextoSegundos();
+  if (historico.length > MIN_CONTEXTO_CONTINUIDADE) {
+    const primeiroNaJanela = historico.findIndex((item) => item.timestamp >= inicioJanela);
+    const indiceCortePorDia = primeiroNaJanela === -1 ? historico.length - MIN_CONTEXTO_CONTINUIDADE : primeiroNaJanela;
+    const indiceMaximoPreservandoMinimo = historico.length - MIN_CONTEXTO_CONTINUIDADE;
+    const cortarAte = Math.min(indiceCortePorDia, indiceMaximoPreservandoMinimo);
+
+    if (cortarAte > 0) {
+      const removidos = historico.splice(0, cortarAte);
+      for (const r of removidos) {
+        if (r.id) idsHistorico.delete(r.id);
+      }
+    }
+  }
+
+  if (historico.length > MAX_HISTORICO) {
+    const removidos = historico.splice(0, historico.length - MAX_HISTORICO);
+    for (const r of removidos) {
+      if (r.id) idsHistorico.delete(r.id);
+    }
+  }
+}
+
+function adicionarAoHistorico(role, text, opcoes = {}) {
+  const textoLimpo = String(text || '').trim();
+  if (!textoLimpo) return;
+
+  const id = opcoes.id || null;
+  if (id && idsHistorico.has(id)) return;
+
+  const timestamp = Number.isFinite(opcoes.timestamp)
+    ? opcoes.timestamp
+    : Math.floor(Date.now() / 1000);
+
+  historico.push({
+    id,
+    role,
+    text: textoLimpo,
+    timestamp,
+  });
+
+  if (id) idsHistorico.add(id);
+  podarHistorico();
+}
+
+function obterAvisoConfig() {
+  const faltando = [];
+  if (!GEMINI_API_KEY) faltando.push('GEMINI_API_KEY');
+  if (!NUMERO_ALVO) faltando.push('NUMERO_NAMORADA');
+  if (faltando.length === 0) return null;
+  return `Preencha ${faltando.join(' e ')} no arquivo .env e reinicie o bot.`;
+}
+
+function serializarPendentes() {
+  return pendentes.map((item) => ({
+    id: item.id,
+    textoRecebido: item.textoRecebido,
+    sugestaoGemini: item.sugestaoGemini,
+    recebidaEm: item.recebidaEm,
+    erroGemini: item.erroGemini,
+    enviando: item.enviando,
+  }));
+}
+
+function obterEstado() {
+  return {
+    botLigado,
+    modo,
+    promptSistema,
+    whatsappStatus,
+    geminiModel: GEMINI_MODEL,
+    historicoCount: historico.length,
+    maxHistorico: MAX_HISTORICO,
+    pendentes: serializarPendentes(),
+    ultimoErro,
+    configAviso: obterAvisoConfig(),
+  };
+}
+
+function formatarDataCompleta(data) {
+  return data.toLocaleDateString('pt-BR', {
+    weekday: 'long',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+}
+
+function chaveDiaLocal(data) {
+  const ano = data.getFullYear();
+  const mes = String(data.getMonth() + 1).padStart(2, '0');
+  const dia = String(data.getDate()).padStart(2, '0');
+  return `${ano}-${mes}-${dia}`;
+}
+
+function rotularDia(dataMsg, agora = new Date()) {
+  const inicioHoje = new Date(agora);
+  inicioHoje.setHours(0, 0, 0, 0);
+  const inicioMsg = new Date(dataMsg);
+  inicioMsg.setHours(0, 0, 0, 0);
+  const diffDias = Math.round((inicioHoje - inicioMsg) / 86400000);
+  const base = formatarDataCompleta(inicioMsg);
+
+  if (diffDias === 0) return `${base} (HOJE)`;
+  if (diffDias === 1) return `${base} (ONTEM — DIA ANTERIOR)`;
+  if (diffDias > 1) return `${base} (${diffDias} dias atrás — DIA ANTERIOR)`;
+  return base;
+}
+
+function montarTranscricao(mensagens, agora = new Date()) {
+  const linhas = [];
+  let ultimoDia = null;
+
+  for (const item of mensagens.slice(-MAX_HISTORICO)) {
+    const texto = String(item.text || '').trim();
+    if (!texto) continue;
+
+    const dataMsg = new Date((item.timestamp || Math.floor(agora.getTime() / 1000)) * 1000);
+    const chaveDia = chaveDiaLocal(dataMsg);
+    if (chaveDia !== ultimoDia) {
+      if (linhas.length > 0) linhas.push('');
+      linhas.push(`=== ${rotularDia(dataMsg, agora)} ===`);
+      ultimoDia = chaveDia;
+    }
+
+    const quem = item.role === 'model' ? 'EU' : 'ELA';
+    const hora = dataMsg.toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    const textoUmaLinha = texto.replace(/\n+/g, ' | ');
+    linhas.push(`[${hora}] ${quem}: ${textoUmaLinha}`);
+  }
+  return linhas.join('\n');
+}
+
+function montarSystemInstruction(agora = new Date()) {
+  const ontem = new Date(agora);
+  ontem.setDate(ontem.getDate() - 1);
+  const amanha = new Date(agora);
+  amanha.setDate(amanha.getDate() + 1);
+
+  const horaAtual = agora.toLocaleTimeString('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  return `${promptSistema}
+
+REGRAS DE CONTEXTO, DATAS E IDENTIDADE (OBRIGATÓRIAS):
+- PRIORIDADE MÁXIMA: fidelidade ao histórico da conversa. Se houver qualquer conflito entre regras de estilo/personalidade acima e o que está acontecendo na conversa, siga SEMPRE a conversa real. Nunca force elogios, detalhes sensoriais, perguntas filosóficas ou sugestão de dia/hora quando não fizer sentido natural.
+- AGORA: ${formatarDataCompleta(agora)} às ${horaAtual}.
+- ONTEM foi: ${formatarDataCompleta(ontem)}.
+- HOJE é: ${formatarDataCompleta(agora)}.
+- AMANHÃ é: ${formatarDataCompleta(amanha)}.
+- ATENÇÃO COM DATAS: na transcrição abaixo, as mensagens estão separadas por cabeçalho de dia (ex.: "=== ... (ONTEM — DIA ANTERIOR) ===" ou "=== ... (HOJE) ==="). Se uma mensagem de um dia ANTERIOR disser "hoje", "agora", "mais tarde" ou "amanhã", isso se refere à DATA daquele cabeçalho, NUNCA à data atual! Não trate planos de dias passados ou futuros como se fossem para hoje.
+- Na transcrição, "EU" sou eu (o namorado, gênero masculino) e "ELA" é minha namorada (gênero feminino).
+- Responda sempre como "EU" (no masculino: ex. "pronto", "indo", "achei", "comigo") falando para "ELA".
+- Leia todo o histórico em ordem cronológica antes de responder, respeitando quem disse cada mensagem e o tempo verbal (passado, presente ou futuro).
+- Se algum detalhe (data, horário, local, nome ou quem vai pagar) não estiver claro ou confirmado, não invente: pergunte ou responda de forma neutra.
+- Retorne APENAS o texto da mensagem que vou enviar no WhatsApp, sem prefixos como "EU:" ou "[HH:MM]".`;
+}
+
+async function gerarSugestaoGemini(mensagens) {
+  if (!GEMINI_API_KEY) {
+    throw new Error('GEMINI_API_KEY não configurada no arquivo .env.');
+  }
+
+  const agora = new Date();
+  const transcricao = montarTranscricao(mensagens, agora);
+  const promptUsuario = `HISTÓRICO RECENTE DA CONVERSA (agrupado por dia, em ordem cronológica):
+${transcricao}
+
+Com base no histórico acima e respeitando a DATA de cada seção (HOJE vs dias anteriores), escreva apenas a minha próxima resposta ("EU") para responder à última mensagem (ou últimas mensagens seguidas sem resposta) dela.`;
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(30000),
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: montarSystemInstruction(agora) }] },
+      generationConfig: {
+        temperature: 0.4,
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: promptUsuario }],
+        },
+      ],
+    }),
+  });
+
+  const data = await response.json().catch(() => null);
+
+  if (!response.ok) {
+    const detalhe = data?.error?.message || `Erro HTTP ${response.status} na API do Gemini.`;
+    throw new Error(detalhe);
+  }
+
+  const partes = data?.candidates?.[0]?.content?.parts || [];
+  const texto = partes
+    .filter((part) => !part?.thought)
+    .map((part) => part?.text || '')
+    .join('')
+    .trim();
+
+  if (!texto) {
+    const motivo =
+      data?.candidates?.[0]?.finishReason ||
+      data?.promptFeedback?.blockReason ||
+      'resposta vazia';
+    throw new Error(`Gemini não retornou texto (${motivo}).`);
+  }
+
+  return texto;
+}
+
+const client = new Client({
+  authStrategy: new LocalAuth(),
+  puppeteer: {
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  },
+});
+
+function registrarMsgEnviadaPeloBot(sentMsg) {
+  const id = sentMsg?.id?._serialized;
+  if (!id) return;
+  mensagensEnviadasPeloBot.add(id);
+  if (mensagensEnviadasPeloBot.size > 100) {
+    const primeiro = mensagensEnviadasPeloBot.values().next().value;
+    mensagensEnviadasPeloBot.delete(primeiro);
+  }
+}
+
+async function enviarParaChat(chatId, texto) {
+  try {
+    const sentMsg = await client.sendMessage(chatId, texto);
+    registrarMsgEnviadaPeloBot(sentMsg);
+    return sentMsg;
+  } catch (err) {
+    if (String(err?.message || '').includes('markedUnread')) {
+      const sentMsg = await client.sendMessage(chatId, texto, { sendSeen: false });
+      registrarMsgEnviadaPeloBot(sentMsg);
+      return sentMsg;
+    }
+    throw err;
+  }
+}
+
+async function enviarWhatsApp(texto) {
+  if (whatsappStatus !== 'conectado') {
+    throw new Error('WhatsApp ainda não está conectado.');
+  }
+  if (!NUMERO_ALVO) {
+    throw new Error('NUMERO_NAMORADA não configurado no arquivo .env.');
+  }
+
+  const destinoPrincipal = chatIdEnvio || NUMERO_ALVO;
+  try {
+    return await enviarParaChat(destinoPrincipal, texto);
+  } catch (err) {
+    if (destinoPrincipal !== NUMERO_ALVO) {
+      return await enviarParaChat(NUMERO_ALVO, texto);
+    }
+    throw err;
+  }
+}
+
+async function inicializarContatoAlvo() {
+  if (!NUMERO_ALVO) return;
+  idsPermitidos.clear();
+  idsPermitidos.add(NUMERO_ALVO);
+  chatIdEnvio = NUMERO_ALVO;
+
+  if (!NUMERO_ALVO.endsWith('@lid')) {
+    for (const digitos of digitosPermitidos) {
+      try {
+        const numeroInfo = await client.getNumberId(digitos);
+        if (numeroInfo?._serialized) {
+          idsPermitidos.add(numeroInfo._serialized);
+          chatIdEnvio = numeroInfo._serialized;
+        }
+      } catch (err) {
+        console.warn('Não foi possível validar número no WhatsApp:', err.message);
+      }
+    }
+  }
+
+  try {
+    const mapeamentos = await client.getContactLidAndPhone(Array.from(idsPermitidos));
+    for (const item of mapeamentos || []) {
+      if (item?.pn) {
+        idsPermitidos.add(item.pn);
+        chatIdEnvio = item.pn;
+      }
+      if (item?.lid) {
+        idsPermitidos.add(item.lid);
+      }
+    }
+  } catch (err) {
+    console.warn('Não foi possível resolver LID do contato:', err.message);
+  }
+
+  console.log(`Contato monitorado: ${Array.from(idsPermitidos).join(', ')}`);
+}
+
+async function formatarTextoComCitacao(msg) {
+  const texto = (msg.body || '').trim();
+  if (!texto) return '';
+
+  if (msg.hasQuotedMsg && typeof msg.getQuotedMessage === 'function') {
+    try {
+      const citada = await msg.getQuotedMessage();
+      const textoCitado = (citada?.body || '').trim();
+      if (textoCitado) {
+        return `[Respondendo à mensagem: "${textoCitado}"]\n${texto}`;
+      }
+    } catch {
+      // ignora se a mensagem citada não estiver mais disponível
+    }
+  }
+
+  return texto;
+}
+
+async function carregarHistoricoInicial() {
+  if (!NUMERO_ALVO) return 0;
+  const candidatos = Array.from(new Set([chatIdEnvio, ...idsPermitidos, NUMERO_ALVO].filter(Boolean)));
+  const inicioJanela = inicioJanelaContextoSegundos();
+
+  for (const chatId of candidatos) {
+    try {
+      const chat = await client.getChatById(chatId);
+      if (!chat || typeof chat.fetchMessages !== 'function') continue;
+
+      const mensagens = await chat.fetchMessages({ limit: MAX_HISTORICO });
+      if (!Array.isArray(mensagens) || mensagens.length === 0) continue;
+
+      const ordenadas = [...mensagens].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+      const comTexto = ordenadas.filter((m) => (m?.body || '').trim().length > 0);
+      const naJanela = comTexto.filter((m) => (m.timestamp || 0) >= inicioJanela);
+      const selecionadas =
+        naJanela.length >= MIN_CONTEXTO_CONTINUIDADE
+          ? naJanela
+          : comTexto.slice(-MIN_CONTEXTO_CONTINUIDADE);
+
+      historico.length = 0;
+      idsHistorico.clear();
+
+      const inicioResolverCitacoes = Math.max(0, selecionadas.length - 40);
+      for (let i = 0; i < selecionadas.length; i++) {
+        const m = selecionadas[i];
+        const texto =
+          i >= inicioResolverCitacoes
+            ? await formatarTextoComCitacao(m)
+            : (m.body || '').trim();
+        if (!texto) continue;
+
+        adicionarAoHistorico(m.fromMe ? 'model' : 'user', texto, {
+          id: m.id?._serialized || null,
+          timestamp: m.timestamp,
+        });
+      }
+
+      console.log(
+        `Histórico carregado do WhatsApp (últimos ${DIAS_CONTEXTO} dias): ${historico.length} mensagem(ns).`,
+      );
+      return historico.length;
+    } catch {
+      // tenta próximo candidato
+    }
+  }
+  return 0;
+}
+
+function ehPreFiltroBasico(msg) {
+  if (!NUMERO_ALVO) return false;
+  if (!msg || msg.fromMe || msg.isStatus) return false;
+  if (!msg.from || msg.from.endsWith('@g.us') || msg.from === 'status@broadcast') return false;
+  if (!msg.body || !msg.body.trim()) return false;
+  return true;
+}
+
+async function ehMensagemPermitida(msg) {
+  if (!ehPreFiltroBasico(msg)) return false;
+
+  if (idsPermitidos.has(msg.from)) {
+    chatIdEnvio = msg.from;
+    return true;
+  }
+
+  if (msg.from.endsWith('@c.us') && digitosPermitidos.has(extrairDigitos(msg.from))) {
+    idsPermitidos.add(msg.from);
+    chatIdEnvio = msg.from;
+    return true;
+  }
+
+  if (msg.from.endsWith('@lid')) {
+    try {
+      const [lidInfo] = (await client.getContactLidAndPhone([msg.from])) || [];
+      const pn = lidInfo?.pn;
+      if (pn && (idsPermitidos.has(pn) || digitosPermitidos.has(extrairDigitos(pn)))) {
+        idsPermitidos.add(msg.from);
+        idsPermitidos.add(pn);
+        chatIdEnvio = msg.from;
+        return true;
+      }
+    } catch (err) {
+      console.warn('Erro ao resolver @lid da mensagem:', err.message);
+    }
+
+    try {
+      const contato = await msg.getContact();
+      const contatoId = contato?.id?._serialized || '';
+      const digitosContato = extrairDigitos(contato?.number || contatoId);
+      if (
+        (contatoId && idsPermitidos.has(contatoId)) ||
+        (digitosContato && digitosPermitidos.has(digitosContato))
+      ) {
+        idsPermitidos.add(msg.from);
+        if (contatoId) idsPermitidos.add(contatoId);
+        chatIdEnvio = msg.from;
+        return true;
+      }
+    } catch (err) {
+      console.warn('Erro ao consultar contato da mensagem:', err.message);
+    }
+  }
+
+  return false;
+}
+
+function aguardar(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function calcularAtrasoDigitacaoMs(texto) {
+  const tamanho = String(texto || '').trim().length;
+  const baseMs = 1200 + tamanho * 45 + Math.floor(Math.random() * 800);
+  return Math.min(8000, Math.max(1500, baseMs));
+}
+
+async function simularDigitando(chatId) {
+  try {
+    const chat = await client.getChatById(chatId);
+    if (chat && typeof chat.sendStateTyping === 'function') {
+      await chat.sendStateTyping();
+      return chat;
+    }
+  } catch {
+    // Melhor esforço: não impede o envio se o estado de digitação falhar
+  }
+  return null;
+}
+
+async function processarMensagem(msg) {
+  if (!botLigado) return;
+
+  const textoRecebido = await formatarTextoComCitacao(msg);
+  if (!textoRecebido) return;
+  console.log(`Ela disse: ${textoRecebido}`);
+
+  adicionarAoHistorico('user', textoRecebido, {
+    id: msg.id?._serialized || null,
+    timestamp: msg.timestamp,
+  });
+
+  if (modo === 'automatico') {
+    try {
+      const resposta = await gerarSugestaoGemini(historico);
+      const atrasoMs = calcularAtrasoDigitacaoMs(resposta);
+      const destino = chatIdEnvio || NUMERO_ALVO;
+
+      console.log(`Simulando digitação por ${(atrasoMs / 1000).toFixed(1)}s...`);
+      const chat = await simularDigitando(destino);
+      await aguardar(atrasoMs);
+
+      if (chat && typeof chat.clearState === 'function') {
+        await chat.clearState().catch(() => {});
+      }
+
+      if (!botLigado) {
+        console.log('Envio automático cancelado (bot desligado durante a espera).');
+        return;
+      }
+
+      const sentMsg = await enviarWhatsApp(resposta);
+      adicionarAoHistorico('model', resposta, {
+        id: sentMsg?.id?._serialized || null,
+        timestamp: sentMsg?.timestamp,
+      });
+      ultimoErro = null;
+      console.log(`Bot respondeu (automático): ${resposta}`);
+    } catch (err) {
+      ultimoErro = err.message;
+      console.error('Erro ao responder automaticamente:', err.message);
+    }
+    return;
+  }
+
+  let sugestao = '';
+  let erroGemini = null;
+
+  try {
+    sugestao = await gerarSugestaoGemini(historico);
+    ultimoErro = null;
+  } catch (err) {
+    erroGemini = err.message;
+    ultimoErro = err.message;
+    console.error('Erro ao gerar sugestão do Gemini:', err.message);
+  }
+
+  pendentes.push({
+    id: String(proximoIdPendente++),
+    textoRecebido,
+    sugestaoGemini: sugestao,
+    recebidaEm: new Date().toISOString(),
+    erroGemini,
+    enviando: false,
+  });
+
+  console.log(
+    `Mensagem aguardando aprovação: ${sugestao || '[erro no Gemini - responda manualmente no painel]'}`,
+  );
+}
+
+let timerAguardandoReady = null;
+
+function limparTimerReady() {
+  if (timerAguardandoReady) {
+    clearTimeout(timerAguardandoReady);
+    timerAguardandoReady = null;
+  }
+}
+
+client.on('loading_screen', (percent, message) => {
+  console.log(`Carregando WhatsApp: ${percent}% (${message || 'sincronizando'})`);
+});
+
+client.on('change_state', (state) => {
+  console.log(`Estado do WhatsApp: ${state}`);
+});
+
+client.on('qr', (qr) => {
+  limparTimerReady();
+  whatsappStatus = 'qr';
+  console.log('Escaneie este QR Code com o seu WhatsApp:');
+  qrcode.generate(qr, { small: true });
+});
+
+client.on('authenticated', () => {
+  whatsappStatus = 'autenticado';
+  ultimoErro = null;
+  console.log('WhatsApp autenticado! Aguardando evento ready...');
+  limparTimerReady();
+  timerAguardandoReady = setTimeout(() => {
+    if (whatsappStatus === 'autenticado') {
+      ultimoErro =
+        'WhatsApp autenticou, mas ainda não ficou pronto após 45s. Tente reiniciar o bot (Ctrl+C e node index.js).';
+      console.warn(ultimoErro);
+    }
+  }, 45000);
+});
+
+client.on('ready', () => {
+  limparTimerReady();
+  whatsappStatus = 'conectado';
+  ultimoErro = null;
+  console.log('Bot conectado e pronto!');
+  inicializarContatoAlvo()
+    .then(() => carregarHistoricoInicial())
+    .catch((err) => {
+      ultimoErro = `Erro ao carregar histórico inicial: ${err.message}`;
+      console.warn(ultimoErro);
+    });
+});
+
+client.on('auth_failure', (msg) => {
+  limparTimerReady();
+  whatsappStatus = 'erro';
+  ultimoErro = `Falha na autenticação do WhatsApp: ${msg}`;
+  console.error(ultimoErro);
+});
+
+client.on('disconnected', (reason) => {
+  limparTimerReady();
+  whatsappStatus = 'desconectado';
+  ultimoErro = `WhatsApp desconectado: ${reason}`;
+  console.warn(ultimoErro);
+});
+
+process.on('unhandledRejection', (reason) => {
+  const msg = reason?.message || String(reason);
+  if (whatsappStatus === 'autenticado' || whatsappStatus === 'iniciando') {
+    ultimoErro = `Erro interno do WhatsApp Web: ${msg}`;
+  }
+  console.error('Erro não tratado:', msg);
+});
+
+client.on('message_create', (msg) => {
+  if (!msg || !msg.fromMe || msg.isStatus) return;
+  if (!msg.to || msg.to.endsWith('@g.us') || msg.to === 'status@broadcast') return;
+  if (!msg.body || !msg.body.trim()) return;
+  if (mensagensEnviadasPeloBot.has(msg.id?._serialized)) return;
+
+  const ehParaEla =
+    idsPermitidos.has(msg.to) || digitosPermitidos.has(extrairDigitos(msg.to));
+  if (!ehParaEla) return;
+
+  filaProcessamento = filaProcessamento
+    .then(async () => {
+      const textoManual = await formatarTextoComCitacao(msg);
+      if (textoManual) {
+        adicionarAoHistorico('model', textoManual, {
+          id: msg.id?._serialized || null,
+          timestamp: msg.timestamp,
+        });
+      }
+    })
+    .catch((err) => {
+      console.warn('Erro ao registrar mensagem manual:', err.message);
+    });
+});
+
+client.on('message', (msg) => {
+  if (!ehPreFiltroBasico(msg)) return;
+  if (!botLigado) return;
+
+  filaProcessamento = filaProcessamento
+    .then(async () => {
+      if (!botLigado) return;
+      const permitida = await ehMensagemPermitida(msg);
+      if (!permitida) return;
+      await processarMensagem(msg);
+    })
+    .catch((err) => {
+      ultimoErro = err.message;
+      console.error('Erro ao processar mensagem:', err);
+    });
+});
+
+const app = express();
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.get('/api/status', (req, res) => {
+  res.json(obterEstado());
+});
+
+app.get('/api/historico', (req, res) => {
+  res.json({
+    total: historico.length,
+    maxHistorico: MAX_HISTORICO,
+    transcricao: montarTranscricao(historico),
+  });
+});
+
+app.post('/api/toggle', (req, res) => {
+  if (typeof req.body?.botLigado === 'boolean') {
+    botLigado = req.body.botLigado;
+  } else {
+    botLigado = !botLigado;
+  }
+  console.log(`Bot ${botLigado ? 'LIGADO' : 'DESLIGADO'} pelo painel.`);
+  res.json({ ok: true, estado: obterEstado() });
+});
+
+app.post('/api/modo', (req, res) => {
+  const novoModo = req.body?.modo;
+  if (novoModo !== undefined) {
+    if (novoModo !== 'aprovar' && novoModo !== 'automatico') {
+      return res.status(400).json({ erro: 'Modo inválido. Use "aprovar" ou "automatico".' });
+    }
+    modo = novoModo;
+  } else {
+    modo = modo === 'aprovar' ? 'automatico' : 'aprovar';
+  }
+  console.log(`Modo alterado para: ${modo}`);
+  return res.json({ ok: true, estado: obterEstado() });
+});
+
+app.post('/api/prompt', (req, res) => {
+  const novoPrompt = typeof req.body?.promptSistema === 'string' ? req.body.promptSistema.trim() : '';
+  if (!novoPrompt) {
+    return res.status(400).json({ erro: 'O prompt de personalidade não pode estar vazio.' });
+  }
+  promptSistema = novoPrompt;
+  console.log('Prompt de personalidade atualizado pelo painel.');
+  return res.json({ ok: true, estado: obterEstado() });
+});
+
+app.post('/api/pendentes/:id/enviar', async (req, res) => {
+  const pendente = pendentes.find((item) => item.id === req.params.id);
+  if (!pendente) {
+    return res.status(404).json({ erro: 'Mensagem pendente não encontrada.' });
+  }
+  if (pendente.enviando) {
+    return res.status(409).json({ erro: 'Essa resposta já está sendo enviada.' });
+  }
+
+  const texto = typeof req.body?.texto === 'string' ? req.body.texto.trim() : '';
+  if (!texto) {
+    return res.status(400).json({ erro: 'Digite uma resposta antes de enviar.' });
+  }
+
+  pendente.enviando = true;
+  try {
+    const sentMsg = await enviarWhatsApp(texto);
+    const idx = pendentes.findIndex((item) => item.id === pendente.id);
+    if (idx !== -1) pendentes.splice(idx, 1);
+
+    adicionarAoHistorico('model', texto, {
+      id: sentMsg?.id?._serialized || null,
+      timestamp: sentMsg?.timestamp,
+    });
+    ultimoErro = null;
+    console.log(`Bot respondeu (aprovado): ${texto}`);
+    return res.json({ ok: true, estado: obterEstado() });
+  } catch (err) {
+    pendente.enviando = false;
+    ultimoErro = err.message;
+    console.error('Erro ao enviar resposta aprovada:', err.message);
+    return res.status(500).json({ erro: err.message, estado: obterEstado() });
+  }
+});
+
+app.post('/api/recarregar-historico', async (req, res) => {
+  if (whatsappStatus !== 'conectado') {
+    return res.status(503).json({ erro: 'WhatsApp ainda não está conectado.' });
+  }
+  try {
+    const total = await carregarHistoricoInicial();
+    return res.json({ ok: true, total, estado: obterEstado() });
+  } catch (err) {
+    return res.status(500).json({ erro: err.message, estado: obterEstado() });
+  }
+});
+
+app.post('/api/pendentes/:id/descartar', (req, res) => {
+  const idx = pendentes.findIndex((item) => item.id === req.params.id);
+  if (idx === -1) {
+    return res.status(404).json({ erro: 'Mensagem pendente não encontrada.' });
+  }
+  if (pendentes[idx].enviando) {
+    return res.status(409).json({ erro: 'Não é possível descartar enquanto a mensagem está sendo enviada.' });
+  }
+
+  pendentes.splice(idx, 1);
+  console.log('Mensagem pendente descartada.');
+  return res.json({ ok: true, estado: obterEstado() });
+});
+
+const server = app.listen(PORT, () => {
+  console.log(`Painel web disponível em http://localhost:${PORT}`);
+  const aviso = obterAvisoConfig();
+  if (aviso) {
+    console.warn(`Aviso: ${aviso}`);
+  }
+});
+
+if (process.env.SKIP_WHATSAPP !== '1') {
+  client.initialize().catch((err) => {
+    whatsappStatus = 'erro';
+    ultimoErro = `Erro ao inicializar WhatsApp: ${err.message}`;
+    console.error(ultimoErro);
+  });
+}
+
+module.exports = { app, server, client };
