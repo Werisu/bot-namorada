@@ -246,17 +246,34 @@ REGRAS DE CONTEXTO, DATAS E IDENTIDADE (OBRIGATÓRIAS):
 - Retorne APENAS o texto da mensagem que vou enviar no WhatsApp, sem prefixos como "EU:" ou "[HH:MM]".`;
 }
 
-async function gerarSugestaoGemini(mensagens) {
+async function gerarSugestaoGemini(mensagens, midiaAtual = null) {
   if (!GEMINI_API_KEY) {
     throw new Error('GEMINI_API_KEY não configurada no arquivo .env.');
   }
 
   const agora = new Date();
   const transcricao = montarTranscricao(mensagens, agora);
+  const instrucaoMidia = midiaAtual
+    ? midiaAtual.tipo === 'image'
+      ? '\n\nA última mensagem dela inclui a IMAGEM anexada acima. Analise a imagem (e a legenda, se houver) junto com o histórico.'
+      : '\n\nA última mensagem dela é o ÁUDIO anexado acima. Ouça com atenção o que ela disse no áudio junto com o histórico.'
+    : '';
+
   const promptUsuario = `HISTÓRICO RECENTE DA CONVERSA (agrupado por dia, em ordem cronológica):
-${transcricao}
+${transcricao}${instrucaoMidia}
 
 Com base no histórico acima e respeitando a DATA de cada seção (HOJE vs dias anteriores), escreva apenas a minha próxima resposta ("EU") para responder à última mensagem (ou últimas mensagens seguidas sem resposta) dela.`;
+
+  const userParts = [];
+  if (midiaAtual && midiaAtual.data && midiaAtual.mime_type) {
+    userParts.push({
+      inline_data: {
+        mime_type: midiaAtual.mime_type,
+        data: midiaAtual.data,
+      },
+    });
+  }
+  userParts.push({ text: promptUsuario });
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
 
@@ -272,7 +289,7 @@ Com base no histórico acima e respeitando a DATA de cada seção (HOJE vs dias 
       contents: [
         {
           role: 'user',
-          parts: [{ text: promptUsuario }],
+          parts: userParts,
         },
       ],
     }),
@@ -401,14 +418,57 @@ async function inicializarContatoAlvo() {
   console.log(`Contato monitorado: ${Array.from(idsPermitidos).join(', ')}`);
 }
 
+const TIPOS_MIDIA_SUPORTADOS = new Set(['ptt', 'audio', 'image']);
+
+function ehMidiaSuportada(msg) {
+  return Boolean(msg && TIPOS_MIDIA_SUPORTADOS.has(msg.type));
+}
+
+function marcadorMidia(msg) {
+  if (msg?.type === 'ptt' || msg?.type === 'audio') return '[Áudio]';
+  if (msg?.type === 'image') return '[Imagem]';
+  return '';
+}
+
+function obterTextoOuMarcador(msg) {
+  const texto = (msg?.body || '').trim();
+  const marcador = marcadorMidia(msg);
+  if (marcador && texto) return `${marcador} ${texto}`;
+  if (marcador) return marcador;
+  return texto;
+}
+
+async function baixarMidiaParaGemini(msg) {
+  if (!ehMidiaSuportada(msg)) return null;
+  if (typeof msg.downloadMedia !== 'function') {
+    throw new Error('downloadMedia() indisponível para esta mensagem.');
+  }
+
+  const media = await msg.downloadMedia();
+  if (!media || !media.data || !media.mimetype) {
+    throw new Error(`Não foi possível baixar a mídia (${marcadorMidia(msg) || msg.type}).`);
+  }
+
+  const mimeLimpo = String(media.mimetype).split(';')[0].trim();
+  if (!mimeLimpo) {
+    throw new Error('MIME type inválido na mídia recebida.');
+  }
+
+  return {
+    mime_type: mimeLimpo,
+    data: media.data,
+    tipo: msg.type,
+  };
+}
+
 async function formatarTextoComCitacao(msg) {
-  const texto = (msg.body || '').trim();
+  const texto = obterTextoOuMarcador(msg);
   if (!texto) return '';
 
   if (msg.hasQuotedMsg && typeof msg.getQuotedMessage === 'function') {
     try {
       const citada = await msg.getQuotedMessage();
-      const textoCitado = (citada?.body || '').trim();
+      const textoCitado = obterTextoOuMarcador(citada);
       if (textoCitado) {
         return `[Respondendo à mensagem: "${textoCitado}"]\n${texto}`;
       }
@@ -434,12 +494,12 @@ async function carregarHistoricoInicial() {
       if (!Array.isArray(mensagens) || mensagens.length === 0) continue;
 
       const ordenadas = [...mensagens].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-      const comTexto = ordenadas.filter((m) => (m?.body || '').trim().length > 0);
-      const naJanela = comTexto.filter((m) => (m.timestamp || 0) >= inicioJanela);
+      const comConteudo = ordenadas.filter((m) => obterTextoOuMarcador(m).length > 0);
+      const naJanela = comConteudo.filter((m) => (m.timestamp || 0) >= inicioJanela);
       const selecionadas =
         naJanela.length >= MIN_CONTEXTO_CONTINUIDADE
           ? naJanela
-          : comTexto.slice(-MIN_CONTEXTO_CONTINUIDADE);
+          : comConteudo.slice(-MIN_CONTEXTO_CONTINUIDADE);
 
       historico.length = 0;
       idsHistorico.clear();
@@ -450,7 +510,7 @@ async function carregarHistoricoInicial() {
         const texto =
           i >= inicioResolverCitacoes
             ? await formatarTextoComCitacao(m)
-            : (m.body || '').trim();
+            : obterTextoOuMarcador(m);
         if (!texto) continue;
 
         adicionarAoHistorico(m.fromMe ? 'model' : 'user', texto, {
@@ -474,7 +534,8 @@ function ehPreFiltroBasico(msg) {
   if (!NUMERO_ALVO) return false;
   if (!msg || msg.fromMe || msg.isStatus) return false;
   if (!msg.from || msg.from.endsWith('@g.us') || msg.from === 'status@broadcast') return false;
-  if (!msg.body || !msg.body.trim()) return false;
+  const temTexto = Boolean(msg.body && msg.body.trim());
+  if (!temTexto && !ehMidiaSuportada(msg)) return false;
   return true;
 }
 
@@ -557,14 +618,31 @@ async function processarMensagem(msg) {
   if (!textoRecebido) return;
   console.log(`Ela disse: ${textoRecebido}`);
 
+  let midiaAtual = null;
+  let erroMidia = null;
+  if (ehMidiaSuportada(msg)) {
+    try {
+      midiaAtual = await baixarMidiaParaGemini(msg);
+      console.log(`Mídia baixada para análise (${midiaAtual.mime_type}).`);
+    } catch (err) {
+      erroMidia = err.message;
+      ultimoErro = err.message;
+      console.error('Erro ao baixar mídia:', err.message);
+    }
+  }
+
+  // No histórico em memória fica apenas o texto/legenda ou marcador ([Áudio]/[Imagem]), nunca base64
   adicionarAoHistorico('user', textoRecebido, {
     id: msg.id?._serialized || null,
     timestamp: msg.timestamp,
   });
 
   if (modo === 'automatico') {
+    if (erroMidia) {
+      return;
+    }
     try {
-      const resposta = await gerarSugestaoGemini(historico);
+      const resposta = await gerarSugestaoGemini(historico, midiaAtual);
       const atrasoMs = calcularAtrasoDigitacaoMs(resposta);
       const destino = chatIdEnvio || NUMERO_ALVO;
 
@@ -596,15 +674,17 @@ async function processarMensagem(msg) {
   }
 
   let sugestao = '';
-  let erroGemini = null;
+  let erroGemini = erroMidia;
 
-  try {
-    sugestao = await gerarSugestaoGemini(historico);
-    ultimoErro = null;
-  } catch (err) {
-    erroGemini = err.message;
-    ultimoErro = err.message;
-    console.error('Erro ao gerar sugestão do Gemini:', err.message);
+  if (!erroMidia) {
+    try {
+      sugestao = await gerarSugestaoGemini(historico, midiaAtual);
+      ultimoErro = null;
+    } catch (err) {
+      erroGemini = err.message;
+      ultimoErro = err.message;
+      console.error('Erro ao gerar sugestão do Gemini:', err.message);
+    }
   }
 
   pendentes.push({
@@ -698,7 +778,7 @@ process.on('unhandledRejection', (reason) => {
 client.on('message_create', (msg) => {
   if (!msg || !msg.fromMe || msg.isStatus) return;
   if (!msg.to || msg.to.endsWith('@g.us') || msg.to === 'status@broadcast') return;
-  if (!msg.body || !msg.body.trim()) return;
+  if (!obterTextoOuMarcador(msg)) return;
   if (mensagensEnviadasPeloBot.has(msg.id?._serialized)) return;
 
   const ehParaEla =
