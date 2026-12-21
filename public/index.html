@@ -390,6 +390,92 @@
       justify-content: flex-end;
       flex-wrap: wrap;
     }
+
+    .msg-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      background: #eef2ff;
+      color: #3730a3;
+      padding: 2px 6px;
+      border-radius: 6px;
+      word-break: break-all;
+      user-select: all;
+    }
+
+    .history-list {
+      margin-top: 10px;
+      max-height: 360px;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-right: 4px;
+    }
+
+    .history-day {
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      margin-top: 6px;
+      padding-bottom: 2px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .history-item {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: #f8fafc;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .history-item.is-me {
+      background: #f0fdf4;
+      border-color: #bbf7d0;
+    }
+
+    .history-item-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .history-item-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .history-text {
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 0.9rem;
+      color: var(--text);
+    }
+
+    .inline-reply-box {
+      margin-top: 6px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 0.78rem;
+      border-radius: 8px;
+    }
   </style>
 </head>
 <body>
@@ -459,7 +545,13 @@
           <span class="status-text">Transcrição exata enviada ao Gemini como contexto:</span>
           <button id="refreshHistViewBtn" type="button" class="btn-secondary" style="padding: 6px 12px; font-size: 0.82rem;">Atualizar visualização</button>
         </div>
-        <pre id="historyPreview" style="margin: 10px 0 0; padding: 12px; background: #f8fafc; border: 1px solid var(--border); border-radius: 10px; font-size: 0.82rem; max-height: 280px; overflow: auto; white-space: pre-wrap; word-break: break-word;">Abra esta seção para carregar o histórico.</pre>
+        <div style="margin-top: 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <span class="status-text">Mensagens lidas com <code>id._serialized</code> (clique em <strong>Responder</strong> para citar a mensagem no WhatsApp):</span>
+          <button id="refreshHistViewBtn" type="button" class="btn-secondary btn-sm">Atualizar visualização</button>
+        </div>
+        <div id="historyPreview" class="history-list">
+          <div class="status-text">Abra esta seção para carregar o histórico.</div>
+        </div>
       </details>
     </section>
   </div>
@@ -546,8 +638,19 @@
 
       const meta = document.createElement('div');
       meta.className = 'pending-meta';
+      meta.style.flexWrap = 'wrap';
+      meta.style.gap = '6px';
+
+      const horaEl = document.createElement('span');
       const hora = formatarHora(item.recebidaEm);
-      meta.textContent = hora ? `Recebida às ${hora}` : 'Mensagem recebida';
+      horaEl.textContent = hora ? `Recebida às ${hora}` : 'Mensagem recebida';
+      meta.appendChild(horaEl);
+
+      const idEl = document.createElement('span');
+      idEl.className = 'msg-id';
+      idEl.textContent = item.messageId ? `ID: ${item.messageId}` : 'ID indisponível';
+      meta.appendChild(idEl);
+
       card.appendChild(meta);
 
       const labelRecebida = document.createElement('div');
@@ -584,17 +687,30 @@
       const discardBtn = document.createElement('button');
       discardBtn.type = 'button';
       discardBtn.className = 'btn-danger-outline';
+      discardBtn.dataset.role = 'discard';
       discardBtn.textContent = 'Descartar';
 
       const sendBtn = document.createElement('button');
       sendBtn.type = 'button';
-      sendBtn.className = 'btn-primary';
+      sendBtn.className = 'btn-secondary';
+      sendBtn.dataset.role = 'send';
       sendBtn.textContent = item.enviando ? 'Enviando...' : 'Enviar';
 
+      const replyBtn = document.createElement('button');
+      replyBtn.type = 'button';
+      replyBtn.className = 'btn-primary';
+      replyBtn.dataset.role = 'reply';
+      replyBtn.textContent = item.enviando ? 'Enviando...' : 'Responder';
+      replyBtn.title = item.messageId
+        ? `Responder citando ${item.messageId}`
+        : 'ID da mensagem indisponível para citação';
+
+      const temId = Boolean(item.messageId);
       discardBtn.disabled = Boolean(item.enviando);
       sendBtn.disabled = Boolean(item.enviando);
+      replyBtn.disabled = Boolean(item.enviando) || !temId;
 
-      sendBtn.addEventListener('click', async () => {
+      async function enviarPendente(citar) {
         const texto = textarea.value.trim();
         if (!texto) {
           alert('Digite uma resposta antes de enviar.');
@@ -602,25 +718,39 @@
           return;
         }
         sendBtn.disabled = true;
+        replyBtn.disabled = true;
         discardBtn.disabled = true;
-        sendBtn.textContent = 'Enviando...';
+        if (citar) {
+          replyBtn.textContent = 'Respondendo...';
+        } else {
+          sendBtn.textContent = 'Enviando...';
+        }
 
         try {
+          const payload = citar
+            ? { texto, citar: true, quotedMessageId: item.messageId }
+            : { texto };
           const data = await apiJson(`/api/pendentes/${encodeURIComponent(item.id)}/enviar`, {
             method: 'POST',
-            body: JSON.stringify({ texto }),
+            body: JSON.stringify(payload),
           });
           if (data.estado) renderEstado(data.estado);
         } catch (err) {
           alert(`Erro ao enviar: ${err.message}`);
           sendBtn.disabled = false;
+          replyBtn.disabled = !temId;
           discardBtn.disabled = false;
           sendBtn.textContent = 'Enviar';
+          replyBtn.textContent = 'Responder';
         }
-      });
+      }
+
+      sendBtn.addEventListener('click', () => enviarPendente(false));
+      replyBtn.addEventListener('click', () => enviarPendente(true));
 
       discardBtn.addEventListener('click', async () => {
         sendBtn.disabled = true;
+        replyBtn.disabled = true;
         discardBtn.disabled = true;
         try {
           const data = await apiJson(`/api/pendentes/${encodeURIComponent(item.id)}/descartar`, {
@@ -630,12 +760,14 @@
         } catch (err) {
           alert(`Erro ao descartar: ${err.message}`);
           sendBtn.disabled = false;
+          replyBtn.disabled = !temId;
           discardBtn.disabled = false;
         }
       });
 
       actions.appendChild(discardBtn);
       actions.appendChild(sendBtn);
+      actions.appendChild(replyBtn);
       card.appendChild(actions);
 
       return card;
@@ -665,13 +797,17 @@
       for (const item of pendentes) {
         const existente = pendingList.querySelector(`[data-id="${CSS.escape(item.id)}"]`);
         if (existente) {
-          const buttons = existente.querySelectorAll('button');
-          const sendBtn = buttons[1];
-          const discardBtn = buttons[0];
+          const discardBtn = existente.querySelector('[data-role="discard"]');
+          const sendBtn = existente.querySelector('[data-role="send"]');
+          const replyBtn = existente.querySelector('[data-role="reply"]');
           if (discardBtn) discardBtn.disabled = Boolean(item.enviando);
           if (sendBtn) {
             sendBtn.disabled = Boolean(item.enviando);
             sendBtn.textContent = item.enviando ? 'Enviando...' : 'Enviar';
+          }
+          if (replyBtn) {
+            replyBtn.disabled = Boolean(item.enviando) || !item.messageId;
+            replyBtn.textContent = item.enviando ? 'Enviando...' : 'Responder';
           }
         } else {
           pendingList.appendChild(criarCardPendente(item));
@@ -798,14 +934,153 @@
       }
     });
 
+    function renderHistoricoMensagens(mensagens) {
+      historyPreview.innerHTML = '';
+
+      if (!Array.isArray(mensagens) || mensagens.length === 0) {
+        const vazio = document.createElement('div');
+        vazio.className = 'status-text';
+        vazio.textContent = 'Nenhuma mensagem carregada no histórico ainda.';
+        historyPreview.appendChild(vazio);
+        return;
+      }
+
+      let ultimoDia = null;
+      for (const msg of mensagens) {
+        if (msg.dia && msg.dia !== ultimoDia) {
+          const diaHeader = document.createElement('div');
+          diaHeader.className = 'history-day';
+          diaHeader.textContent = msg.dia;
+          historyPreview.appendChild(diaHeader);
+          ultimoDia = msg.dia;
+        }
+
+        const item = document.createElement('div');
+        item.className = `history-item${msg.role === 'model' ? ' is-me' : ''}`;
+
+        const header = document.createElement('div');
+        header.className = 'history-item-header';
+
+        const meta = document.createElement('div');
+        meta.className = 'history-item-meta';
+
+        const autor = document.createElement('strong');
+        autor.textContent = `${msg.role === 'model' ? 'EU' : 'ELA'} · ${msg.hora || ''}`;
+        meta.appendChild(autor);
+
+        const idChip = document.createElement('span');
+        idChip.className = 'msg-id';
+        idChip.textContent = msg.id ? `ID: ${msg.id}` : 'ID indisponível';
+        meta.appendChild(idChip);
+
+        header.appendChild(meta);
+
+        const replyTrigger = document.createElement('button');
+        replyTrigger.type = 'button';
+        replyTrigger.className = 'btn-secondary btn-sm';
+        replyTrigger.textContent = 'Responder';
+        replyTrigger.disabled = !msg.id;
+        replyTrigger.title = msg.id
+          ? `Responder citando ${msg.id}`
+          : 'ID da mensagem indisponível para citação';
+        header.appendChild(replyTrigger);
+
+        item.appendChild(header);
+
+        const textoEl = document.createElement('div');
+        textoEl.className = 'history-text';
+        textoEl.textContent = msg.text;
+        item.appendChild(textoEl);
+
+        if (msg.id) {
+          let replyBox = null;
+          replyTrigger.addEventListener('click', () => {
+            if (replyBox) {
+              replyBox.remove();
+              replyBox = null;
+              return;
+            }
+
+            replyBox = document.createElement('div');
+            replyBox.className = 'inline-reply-box';
+
+            const input = document.createElement('textarea');
+            input.rows = 2;
+            input.placeholder = `Responder citando ${msg.id}...`;
+
+            const acoes = document.createElement('div');
+            acoes.className = 'pending-actions';
+
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'btn-secondary btn-sm';
+            cancelBtn.textContent = 'Cancelar';
+            cancelBtn.addEventListener('click', () => {
+              replyBox.remove();
+              replyBox = null;
+            });
+
+            const submitBtn = document.createElement('button');
+            submitBtn.type = 'button';
+            submitBtn.className = 'btn-primary btn-sm';
+            submitBtn.textContent = 'Enviar resposta';
+            submitBtn.addEventListener('click', async () => {
+              const texto = input.value.trim();
+              if (!texto) {
+                alert('Digite uma resposta antes de enviar.');
+                input.focus();
+                return;
+              }
+              submitBtn.disabled = true;
+              cancelBtn.disabled = true;
+              submitBtn.textContent = 'Enviando...';
+
+              try {
+                const data = await apiJson('/api/responder', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    quotedMessageId: msg.id,
+                    texto,
+                  }),
+                });
+                if (data.estado) renderEstado(data.estado);
+                if (data.historico?.mensagens) {
+                  renderHistoricoMensagens(data.historico.mensagens);
+                } else {
+                  await carregarVisualizacaoHistorico();
+                }
+              } catch (err) {
+                alert(`Erro ao responder: ${err.message}`);
+                submitBtn.disabled = false;
+                cancelBtn.disabled = false;
+                submitBtn.textContent = 'Enviar resposta';
+              }
+            });
+
+            acoes.appendChild(cancelBtn);
+            acoes.appendChild(submitBtn);
+            replyBox.appendChild(input);
+            replyBox.appendChild(acoes);
+            item.appendChild(replyBox);
+            input.focus();
+          });
+        }
+
+        historyPreview.appendChild(item);
+      }
+    }
+
     async function carregarVisualizacaoHistorico() {
-      historyPreview.textContent = 'Carregando...';
+      historyPreview.innerHTML = '<div class="status-text">Carregando...</div>';
       try {
         const data = await apiJson('/api/historico');
-        historyPreview.textContent =
-          data.transcricao || 'Nenhuma mensagem carregada no histórico ainda.';
+        renderHistoricoMensagens(data.mensagens || []);
       } catch (err) {
-        historyPreview.textContent = `Erro ao carregar histórico: ${err.message}`;
+        historyPreview.innerHTML = '';
+        const erroEl = document.createElement('div');
+        erroEl.className = 'pending-error';
+        erroEl.textContent = `Erro ao carregar histórico: ${err.message}`;
+        historyPreview.appendChild(erroEl);
       }
     }
 

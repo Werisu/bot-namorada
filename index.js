@@ -120,12 +120,31 @@ function obterAvisoConfig() {
 function serializarPendentes() {
   return pendentes.map((item) => ({
     id: item.id,
+    messageId: item.messageId || null,
     textoRecebido: item.textoRecebido,
     sugestaoGemini: item.sugestaoGemini,
     recebidaEm: item.recebidaEm,
     erroGemini: item.erroGemini,
     enviando: item.enviando,
   }));
+}
+
+function serializarHistorico() {
+  const agora = new Date();
+  return historico.map((item) => {
+    const dataMsg = new Date((item.timestamp || Math.floor(agora.getTime() / 1000)) * 1000);
+    return {
+      id: item.id || null,
+      role: item.role,
+      text: item.text,
+      timestamp: item.timestamp,
+      hora: dataMsg.toLocaleTimeString('pt-BR', {
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+      dia: rotularDia(dataMsg, agora),
+    };
+  });
 }
 
 function obterEstado() {
@@ -302,14 +321,22 @@ function registrarMsgEnviadaPeloBot(sentMsg) {
   }
 }
 
-async function enviarParaChat(chatId, texto) {
+async function enviarParaChat(chatId, texto, opcoes = {}) {
+  const sendOptions = {};
+  if (opcoes.quotedMessageId) {
+    sendOptions.quotedMessageId = opcoes.quotedMessageId;
+  }
+
   try {
-    const sentMsg = await client.sendMessage(chatId, texto);
+    const sentMsg = await client.sendMessage(chatId, texto, sendOptions);
     registrarMsgEnviadaPeloBot(sentMsg);
     return sentMsg;
   } catch (err) {
     if (String(err?.message || '').includes('markedUnread')) {
-      const sentMsg = await client.sendMessage(chatId, texto, { sendSeen: false });
+      const sentMsg = await client.sendMessage(chatId, texto, {
+        ...sendOptions,
+        sendSeen: false,
+      });
       registrarMsgEnviadaPeloBot(sentMsg);
       return sentMsg;
     }
@@ -317,7 +344,7 @@ async function enviarParaChat(chatId, texto) {
   }
 }
 
-async function enviarWhatsApp(texto) {
+async function enviarWhatsApp(texto, opcoes = {}) {
   if (whatsappStatus !== 'conectado') {
     throw new Error('WhatsApp ainda não está conectado.');
   }
@@ -327,10 +354,10 @@ async function enviarWhatsApp(texto) {
 
   const destinoPrincipal = chatIdEnvio || NUMERO_ALVO;
   try {
-    return await enviarParaChat(destinoPrincipal, texto);
+    return await enviarParaChat(destinoPrincipal, texto, opcoes);
   } catch (err) {
     if (destinoPrincipal !== NUMERO_ALVO) {
-      return await enviarParaChat(NUMERO_ALVO, texto);
+      return await enviarParaChat(NUMERO_ALVO, texto, opcoes);
     }
     throw err;
   }
@@ -582,6 +609,7 @@ async function processarMensagem(msg) {
 
   pendentes.push({
     id: String(proximoIdPendente++),
+    messageId: msg.id?._serialized || null,
     textoRecebido,
     sugestaoGemini: sugestao,
     recebidaEm: new Date().toISOString(),
@@ -722,7 +750,50 @@ app.get('/api/historico', (req, res) => {
     total: historico.length,
     maxHistorico: MAX_HISTORICO,
     transcricao: montarTranscricao(historico),
+    mensagens: serializarHistorico(),
   });
+});
+
+app.post('/api/responder', async (req, res) => {
+  const quotedMessageId =
+    typeof req.body?.quotedMessageId === 'string' ? req.body.quotedMessageId.trim() : '';
+  const texto = typeof req.body?.texto === 'string' ? req.body.texto.trim() : '';
+
+  if (!quotedMessageId) {
+    return res.status(400).json({ erro: 'quotedMessageId é obrigatório.' });
+  }
+  if (!texto) {
+    return res.status(400).json({ erro: 'Digite uma resposta antes de enviar.' });
+  }
+
+  try {
+    const sentMsg = await enviarWhatsApp(texto, { quotedMessageId });
+    const citada = historico.find((item) => item.id === quotedMessageId);
+    const textoHistorico = citada?.text
+      ? `[Respondendo à mensagem: "${citada.text}"]\n${texto}`
+      : texto;
+
+    adicionarAoHistorico('model', textoHistorico, {
+      id: sentMsg?.id?._serialized || null,
+      timestamp: sentMsg?.timestamp,
+    });
+    ultimoErro = null;
+    console.log(`Bot respondeu citando ${quotedMessageId}: ${texto}`);
+    return res.json({
+      ok: true,
+      estado: obterEstado(),
+      historico: {
+        total: historico.length,
+        maxHistorico: MAX_HISTORICO,
+        transcricao: montarTranscricao(historico),
+        mensagens: serializarHistorico(),
+      },
+    });
+  } catch (err) {
+    ultimoErro = err.message;
+    console.error('Erro ao responder mensagem citada:', err.message);
+    return res.status(500).json({ erro: err.message, estado: obterEstado() });
+  }
 });
 
 app.post('/api/toggle', (req, res) => {
@@ -773,18 +844,38 @@ app.post('/api/pendentes/:id/enviar', async (req, res) => {
     return res.status(400).json({ erro: 'Digite uma resposta antes de enviar.' });
   }
 
+  const quotedExplicito =
+    typeof req.body?.quotedMessageId === 'string' ? req.body.quotedMessageId.trim() : '';
+  const usarCitacao = Boolean(req.body?.citar || quotedExplicito);
+  const quotedMessageId = usarCitacao
+    ? quotedExplicito || pendente.messageId || ''
+    : '';
+
+  if (usarCitacao && !quotedMessageId) {
+    return res.status(400).json({ erro: 'ID da mensagem original não disponível para citação.' });
+  }
+
   pendente.enviando = true;
   try {
-    const sentMsg = await enviarWhatsApp(texto);
+    const opcoesEnvio = quotedMessageId ? { quotedMessageId } : {};
+    const sentMsg = await enviarWhatsApp(texto, opcoesEnvio);
     const idx = pendentes.findIndex((item) => item.id === pendente.id);
     if (idx !== -1) pendentes.splice(idx, 1);
 
-    adicionarAoHistorico('model', texto, {
+    const textoHistorico = quotedMessageId
+      ? `[Respondendo à mensagem: "${pendente.textoRecebido}"]\n${texto}`
+      : texto;
+
+    adicionarAoHistorico('model', textoHistorico, {
       id: sentMsg?.id?._serialized || null,
       timestamp: sentMsg?.timestamp,
     });
     ultimoErro = null;
-    console.log(`Bot respondeu (aprovado): ${texto}`);
+    console.log(
+      quotedMessageId
+        ? `Bot respondeu (aprovado, citando ${quotedMessageId}): ${texto}`
+        : `Bot respondeu (aprovado): ${texto}`,
+    );
     return res.json({ ok: true, estado: obterEstado() });
   } catch (err) {
     pendente.enviando = false;
