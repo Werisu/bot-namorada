@@ -1,8 +1,11 @@
 require('dotenv').config();
+const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 const express = require('express');
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
+const QRCode = require('qrcode');
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-3-flash-preview').trim();
@@ -50,6 +53,7 @@ let botLigado = true;
 let modo = 'aprovar'; // 'aprovar' | 'automatico'
 let promptSistema = PROMPT_PADRAO;
 let whatsappStatus = 'iniciando';
+let qrCodeDataUrl = null;
 let ultimoErro = null;
 
 const pendentes = [];
@@ -153,6 +157,7 @@ function obterEstado() {
     modo,
     promptSistema,
     whatsappStatus,
+    qrCodeDataUrl,
     geminiModel: GEMINI_MODEL,
     historicoCount: historico.length,
     maxHistorico: MAX_HISTORICO,
@@ -728,12 +733,23 @@ client.on('change_state', (state) => {
 client.on('qr', (qr) => {
   limparTimerReady();
   whatsappStatus = 'qr';
+  ultimoErro = null;
   console.log('Escaneie este QR Code com o seu WhatsApp:');
   qrcode.generate(qr, { small: true });
+  QRCode.toDataURL(qr, { width: 280, margin: 2 })
+    .then((dataUrl) => {
+      if (whatsappStatus === 'qr') {
+        qrCodeDataUrl = dataUrl;
+      }
+    })
+    .catch((err) => {
+      console.warn('Não foi possível gerar imagem do QR Code:', err.message);
+    });
 });
 
 client.on('authenticated', () => {
   whatsappStatus = 'autenticado';
+  qrCodeDataUrl = null;
   ultimoErro = null;
   console.log('WhatsApp autenticado! Aguardando evento ready...');
   limparTimerReady();
@@ -749,6 +765,7 @@ client.on('authenticated', () => {
 client.on('ready', () => {
   limparTimerReady();
   whatsappStatus = 'conectado';
+  qrCodeDataUrl = null;
   ultimoErro = null;
   console.log('Bot conectado e pronto!');
   inicializarContatoAlvo()
@@ -762,6 +779,7 @@ client.on('ready', () => {
 client.on('auth_failure', (msg) => {
   limparTimerReady();
   whatsappStatus = 'erro';
+  qrCodeDataUrl = null;
   ultimoErro = `Falha na autenticação do WhatsApp: ${msg}`;
   console.error(ultimoErro);
 });
@@ -769,6 +787,7 @@ client.on('auth_failure', (msg) => {
 client.on('disconnected', (reason) => {
   limparTimerReady();
   whatsappStatus = 'desconectado';
+  qrCodeDataUrl = null;
   ultimoErro = `WhatsApp desconectado: ${reason}`;
   console.warn(ultimoErro);
 });
@@ -1005,8 +1024,59 @@ const server = app.listen(PORT, () => {
   }
 });
 
+function obterCaminhoChromePuppeteer() {
+  try {
+    const puppeteer = require('puppeteer');
+    return typeof puppeteer.executablePath === 'function' ? puppeteer.executablePath() : null;
+  } catch {
+    return null;
+  }
+}
+
+function instalarChromeAsync() {
+  return new Promise((resolve, reject) => {
+    const cacheDir = path.join(__dirname, '.cache', 'puppeteer');
+    const child = spawn(
+      'npx',
+      ['--no-install', 'puppeteer', 'browsers', 'install', 'chrome'],
+      {
+        stdio: 'inherit',
+        shell: true,
+        env: {
+          ...process.env,
+          PUPPETEER_CACHE_DIR: cacheDir,
+        },
+      },
+    );
+
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`Falha ao instalar Chrome automaticamente (código ${code}).`));
+      }
+    });
+  });
+}
+
+async function iniciarWhatsApp() {
+  if (process.env.RENDER && !process.env.PUPPETEER_EXECUTABLE_PATH) {
+    const caminhoChrome = obterCaminhoChromePuppeteer();
+    if (!caminhoChrome || !fs.existsSync(caminhoChrome)) {
+      whatsappStatus = 'instalando_chrome';
+      console.log('Chrome não encontrado no Render. Baixando automaticamente...');
+      await instalarChromeAsync();
+      whatsappStatus = 'iniciando';
+      console.log('Chrome instalado com sucesso! Iniciando WhatsApp...');
+    }
+  }
+
+  await client.initialize();
+}
+
 if (process.env.SKIP_WHATSAPP !== '1') {
-  client.initialize().catch((err) => {
+  iniciarWhatsApp().catch((err) => {
     whatsappStatus = 'erro';
     ultimoErro = `Erro ao inicializar WhatsApp: ${err.message}`;
     console.error(ultimoErro);

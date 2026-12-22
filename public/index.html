@@ -498,6 +498,12 @@
     <div id="configAlert" class="alert warn"></div>
     <div id="errorAlert" class="alert err"></div>
 
+    <section id="qrCard" class="card" style="display: none; text-align: center;">
+      <h2>Conectar WhatsApp</h2>
+      <p class="card-desc">Abra o WhatsApp no celular → Aparelhos conectados → Conectar aparelho e escaneie o código abaixo.</p>
+      <img id="qrImage" alt="QR Code do WhatsApp" style="width: 260px; max-width: 100%; border-radius: 10px; border: 1px solid var(--border); padding: 8px; background: #ffffff;" />
+    </section>
+
     <div class="grid-2">
       <section class="card">
         <h2>Status do Bot</h2>
@@ -542,10 +548,6 @@
       <details id="historyDetails">
         <summary style="cursor: pointer; font-weight: 700; font-size: 0.96rem;">Ver histórico lido pelo bot (EU e ELA)</summary>
         <div style="margin-top: 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
-          <span class="status-text">Transcrição exata enviada ao Gemini como contexto:</span>
-          <button id="refreshHistViewBtn" type="button" class="btn-secondary" style="padding: 6px 12px; font-size: 0.82rem;">Atualizar visualização</button>
-        </div>
-        <div style="margin-top: 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
           <span class="status-text">Mensagens lidas com <code>id._serialized</code> (clique em <strong>Responder</strong> para citar a mensagem no WhatsApp):</span>
           <button id="refreshHistViewBtn" type="button" class="btn-secondary btn-sm">Atualizar visualização</button>
         </div>
@@ -564,6 +566,8 @@
     const modelSubtitle = document.getElementById('modelSubtitle');
     const configAlert = document.getElementById('configAlert');
     const errorAlert = document.getElementById('errorAlert');
+    const qrCard = document.getElementById('qrCard');
+    const qrImage = document.getElementById('qrImage');
     const toggleBtn = document.getElementById('toggleBtn');
     const toggleLabel = document.getElementById('toggleLabel');
     const toggleHint = document.getElementById('toggleHint');
@@ -587,7 +591,8 @@
 
     const WA_STATUS_MAP = {
       iniciando: { label: 'WhatsApp: Iniciando...', cls: 'badge' },
-      qr: { label: 'WhatsApp: Escaneie o QR no terminal', cls: 'badge warn' },
+      instalando_chrome: { label: 'WhatsApp: Baixando Chrome...', cls: 'badge warn' },
+      qr: { label: 'WhatsApp: Escaneie o QR Code abaixo', cls: 'badge warn' },
       autenticado: { label: 'WhatsApp: Autenticado...', cls: 'badge info' },
       conectado: { label: 'WhatsApp: Conectado', cls: 'badge ok' },
       desconectado: { label: 'WhatsApp: Desconectado', cls: 'badge err' },
@@ -841,6 +846,15 @@
         errorAlert.classList.add('visible');
       } else {
         errorAlert.classList.remove('visible');
+      }
+
+      if (estado.whatsappStatus === 'qr' && estado.qrCodeDataUrl) {
+        if (qrImage.src !== estado.qrCodeDataUrl) {
+          qrImage.src = estado.qrCodeDataUrl;
+        }
+        qrCard.style.display = 'block';
+      } else {
+        qrCard.style.display = 'none';
       }
 
       atualizarBotaoToggle(estado.botLigado);
