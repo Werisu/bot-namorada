@@ -327,14 +327,24 @@ Com base no histórico acima e respeitando a DATA de cada seção (HOJE vs dias 
 
 const client = new Client({
   authStrategy: new LocalAuth(),
+  authTimeoutMs: 120000,
   puppeteer: {
     headless: true,
+    timeout: 120000,
+    protocolTimeout: 120000,
     executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
     args: [
       '--no-sandbox',
       '--disable-setuid-sandbox',
       '--disable-dev-shm-usage',
       '--disable-gpu',
+      '--no-zygote',
+      '--disable-extensions',
+      '--disable-software-rasterizer',
+      '--disable-background-networking',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--renderer-process-limit=1',
     ],
   },
 });
