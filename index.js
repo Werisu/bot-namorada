@@ -1043,10 +1043,24 @@ function obterCliPuppeteer() {
   return path.join(path.dirname(pkgPath), binRel);
 }
 
-function instalarChromeAsync() {
+function limparCacheChromeParcial(cacheDir, caminhoChrome) {
+  const chromeDir = path.join(cacheDir, 'chrome');
+  if (fs.existsSync(chromeDir) && (!caminhoChrome || !fs.existsSync(caminhoChrome))) {
+    console.log(`Removendo pasta incompleta do Chrome em: ${chromeDir}`);
+    fs.rmSync(chromeDir, { recursive: true, force: true });
+  }
+}
+
+function instalarChromeAsync(caminhoChrome = null) {
   return new Promise((resolve, reject) => {
     const cacheDir = path.join(__dirname, '.cache', 'puppeteer');
     fs.mkdirSync(cacheDir, { recursive: true });
+
+    try {
+      limparCacheChromeParcial(cacheDir, caminhoChrome);
+    } catch (err) {
+      console.warn('Não foi possível limpar pasta parcial do Chrome:', err.message);
+    }
 
     let cliPath;
     try {
@@ -1101,7 +1115,7 @@ async function iniciarWhatsApp() {
     if (!caminhoChrome || !fs.existsSync(caminhoChrome)) {
       whatsappStatus = 'instalando_chrome';
       console.log('Chrome não encontrado no Render. Baixando automaticamente...');
-      await instalarChromeAsync();
+      await instalarChromeAsync(caminhoChrome);
       whatsappStatus = 'iniciando';
       console.log('Chrome instalado com sucesso! Iniciando WhatsApp...');
     }
