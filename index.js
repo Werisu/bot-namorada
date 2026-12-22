@@ -55,6 +55,87 @@ let promptSistema = PROMPT_PADRAO;
 let whatsappStatus = 'iniciando';
 let qrCodeDataUrl = null;
 let ultimoErro = null;
+const diagnostico = {
+  url: null,
+  readyState: null,
+  debugVersion: null,
+  socketState: null,
+  title: null,
+  errosConsole: [],
+  errosPagina: [],
+  falhasRede: [],
+  ultimaChecagem: null,
+};
+let timerDiagnostico = null;
+let listenersDiagnosticoAnexados = false;
+
+function registrarErroDiagnostico(lista, msg) {
+  const texto = String(msg || '').slice(0, 300);
+  if (!texto) return;
+  lista.push(texto);
+  if (lista.length > 5) lista.shift();
+}
+
+function pararDiagnosticoWhatsapp() {
+  if (timerDiagnostico) {
+    clearInterval(timerDiagnostico);
+    timerDiagnostico = null;
+  }
+}
+
+function iniciarDiagnosticoWhatsapp() {
+  pararDiagnosticoWhatsapp();
+
+  const checar = async () => {
+    const page = client.pupPage;
+    if (!page) return;
+
+    if (!listenersDiagnosticoAnexados) {
+      listenersDiagnosticoAnexados = true;
+      page.on('pageerror', (err) => {
+        const msg = err?.message || String(err);
+        registrarErroDiagnostico(diagnostico.errosPagina, msg);
+        console.warn(`[WA pageerror] ${msg}`);
+      });
+      page.on('console', (msg) => {
+        const tipo = msg.type();
+        const texto = msg.text();
+        if (tipo === 'error' || /websocket|socket|failed|blocked/i.test(texto)) {
+          registrarErroDiagnostico(diagnostico.errosConsole, `[${tipo}] ${texto}`);
+          console.warn(`[WA console.${tipo}] ${texto.slice(0, 300)}`);
+        }
+      });
+      page.on('requestfailed', (req) => {
+        const url = req.url();
+        if (/whatsapp\.com|whatsapp\.net|^wss:/i.test(url)) {
+          const falha = req.failure()?.errorText || 'desconhecido';
+          const linha = `${url.slice(0, 120)} (${falha})`;
+          registrarErroDiagnostico(diagnostico.falhasRede, linha);
+          console.warn(`[WA requestfailed] ${linha}`);
+        }
+      });
+    }
+
+    try {
+      const info = await page.evaluate(() => ({
+        url: location.href,
+        readyState: document.readyState,
+        debugVersion: window.Debug?.VERSION || null,
+        socketState: window.require?.('WAWebSocketModel')?.Socket?.state || null,
+        title: document.title || null,
+      }));
+      Object.assign(diagnostico, info, { ultimaChecagem: new Date().toISOString() });
+      console.log(
+        `[DIAG] socketState=${info.socketState} debug=${info.debugVersion} readyState=${info.readyState} url=${info.url}`,
+      );
+    } catch (err) {
+      console.warn(`[DIAG] Falha ao inspecionar página: ${err.message}`);
+    }
+  };
+
+  checar();
+  timerDiagnostico = setInterval(checar, 10000);
+}
 
 const pendentes = [];
 let proximoIdPendente = 1;
@@ -163,6 +244,7 @@ function obterEstado() {
     maxHistorico: MAX_HISTORICO,
     pendentes: serializarPendentes(),
     ultimoErro,
+    diagnostico,
     configAviso: obterAvisoConfig(),
   };
 }
@@ -742,6 +824,7 @@ client.on('change_state', (state) => {
 
 client.on('qr', (qr) => {
   limparTimerReady();
+  pararDiagnosticoWhatsapp();
   whatsappStatus = 'qr';
   ultimoErro = null;
   console.log('Escaneie este QR Code com o seu WhatsApp:');
@@ -774,6 +857,7 @@ client.on('authenticated', () => {
 
 client.on('ready', () => {
   limparTimerReady();
+  pararDiagnosticoWhatsapp();
   whatsappStatus = 'conectado';
   qrCodeDataUrl = null;
   ultimoErro = null;
@@ -1208,11 +1292,19 @@ async function iniciarWhatsApp() {
     }
   }
 
-  await client.initialize();
+  iniciarDiagnosticoWhatsapp();
+  try {
+    await client.initialize();
+  } finally {
+    if (whatsappStatus !== 'iniciando') {
+      pararDiagnosticoWhatsapp();
+    }
+  }
 }
 
 if (process.env.SKIP_WHATSAPP !== '1') {
   iniciarWhatsApp().catch((err) => {
+    pararDiagnosticoWhatsapp();
     whatsappStatus = 'erro';
     ultimoErro = `Erro ao inicializar WhatsApp: ${err.message}`;
     console.error(ultimoErro);
