@@ -1,7 +1,6 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
 const express = require('express');
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
@@ -1033,14 +1032,16 @@ function obterCaminhoChromePuppeteer() {
   }
 }
 
-function obterCliPuppeteer() {
-  const pkgPath = require.resolve('puppeteer/package.json');
-  const pkg = require(pkgPath);
-  const binRel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.puppeteer;
-  if (!binRel) {
-    throw new Error('CLI do Puppeteer não encontrado em puppeteer/package.json.');
+function obterBuildIdChromePuppeteer() {
+  try {
+    const revisions = require('puppeteer-core/lib/cjs/puppeteer/revisions.js');
+    if (revisions?.PUPPETEER_REVISIONS?.chrome) {
+      return revisions.PUPPETEER_REVISIONS.chrome;
+    }
+  } catch {
+    // fallback abaixo
   }
-  return path.join(path.dirname(pkgPath), binRel);
+  return null;
 }
 
 function limparCacheChromeParcial(cacheDir, caminhoChrome) {
@@ -1051,62 +1052,62 @@ function limparCacheChromeParcial(cacheDir, caminhoChrome) {
   }
 }
 
-function instalarChromeAsync(caminhoChrome = null) {
-  return new Promise((resolve, reject) => {
-    const cacheDir = path.join(__dirname, '.cache', 'puppeteer');
-    fs.mkdirSync(cacheDir, { recursive: true });
+async function instalarChromeAsync(caminhoChrome = null) {
+  const { Browser, detectBrowserPlatform, install, resolveBuildId } = require('@puppeteer/browsers');
+  const cacheDir = path.join(__dirname, '.cache', 'puppeteer');
+  fs.mkdirSync(cacheDir, { recursive: true });
 
-    try {
-      limparCacheChromeParcial(cacheDir, caminhoChrome);
-    } catch (err) {
-      console.warn('Não foi possível limpar pasta parcial do Chrome:', err.message);
-    }
+  try {
+    limparCacheChromeParcial(cacheDir, caminhoChrome);
+  } catch (err) {
+    console.warn('Não foi possível limpar pasta parcial do Chrome:', err.message);
+  }
 
-    let cliPath;
-    try {
-      cliPath = obterCliPuppeteer();
-    } catch (err) {
-      reject(err);
-      return;
-    }
+  const platform = detectBrowserPlatform();
+  if (!platform) {
+    throw new Error(`Plataforma não suportada para download do Chrome (${process.platform}/${process.arch}).`);
+  }
 
-    const child = spawn(
-      process.execPath,
-      [cliPath, 'browsers', 'install', 'chrome'],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          PUPPETEER_CACHE_DIR: cacheDir,
-        },
-      },
-    );
+  const pinnedBuildId = obterBuildIdChromePuppeteer();
+  const buildId = pinnedBuildId
+    ? await resolveBuildId(Browser.CHROME, platform, pinnedBuildId)
+    : await resolveBuildId(Browser.CHROME, platform, 'stable');
 
-    let logSaida = '';
-    const acumular = (chunk) => {
-      const texto = chunk.toString();
-      logSaida = (logSaida + texto).slice(-800);
-    };
+  console.log(`Baixando Chrome ${buildId} (${platform}) em ${cacheDir}...`);
 
-    child.stdout.on('data', (chunk) => {
-      process.stdout.write(chunk);
-      acumular(chunk);
-    });
-    child.stderr.on('data', (chunk) => {
-      process.stderr.write(chunk);
-      acumular(chunk);
-    });
-
-    child.on('error', reject);
-    child.on('close', (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        const detalhe = logSaida.trim() ? ` | Detalhe: ${logSaida.trim()}` : '';
-        reject(new Error(`Falha ao instalar Chrome automaticamente (código ${code}).${detalhe}`));
+  let ultimoPercentLog = -1;
+  const instalado = await install({
+    browser: Browser.CHROME,
+    buildId,
+    platform,
+    cacheDir,
+    unpack: true,
+    downloadProgressCallback: (downloadedBytes, totalBytes) => {
+      if (!totalBytes) return;
+      const pct = Math.floor((downloadedBytes / totalBytes) * 100);
+      if (pct >= ultimoPercentLog + 25 || pct === 100) {
+        ultimoPercentLog = pct;
+        console.log(`Download do Chrome: ${pct}%`);
       }
-    });
+    },
   });
+
+  if (!instalado?.executablePath || !fs.existsSync(instalado.executablePath)) {
+    const conteudoCache = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).join(', ') : 'vazio';
+    throw new Error(
+      `Download terminou, mas executável não encontrado em: ${instalado?.executablePath || '(nulo)'} | Cache: ${conteudoCache}`,
+    );
+  }
+
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(instalado.executablePath, 0o755);
+    } catch {
+      // ignora se não precisar alterar permissão
+    }
+  }
+
+  return instalado.executablePath;
 }
 
 async function iniciarWhatsApp() {
@@ -1115,9 +1116,18 @@ async function iniciarWhatsApp() {
     if (!caminhoChrome || !fs.existsSync(caminhoChrome)) {
       whatsappStatus = 'instalando_chrome';
       console.log('Chrome não encontrado no Render. Baixando automaticamente...');
-      await instalarChromeAsync(caminhoChrome);
+      const executavelInstalado = await instalarChromeAsync(caminhoChrome);
+      client.options.puppeteer = {
+        ...client.options.puppeteer,
+        executablePath: executavelInstalado,
+      };
       whatsappStatus = 'iniciando';
-      console.log('Chrome instalado com sucesso! Iniciando WhatsApp...');
+      console.log(`Chrome pronto em: ${executavelInstalado}. Iniciando WhatsApp...`);
+    } else {
+      client.options.puppeteer = {
+        ...client.options.puppeteer,
+        executablePath: caminhoChrome,
+      };
     }
   }
 
