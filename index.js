@@ -114,7 +114,7 @@ function obterAvisoConfig() {
   if (!GEMINI_API_KEY) faltando.push('GEMINI_API_KEY');
   if (!NUMERO_ALVO) faltando.push('NUMERO_NAMORADA');
   if (faltando.length === 0) return null;
-  return `Preencha ${faltando.join(' e ')} no arquivo .env e reinicie o bot.`;
+  return `Preencha ${faltando.join(' e ')} no arquivo .env (ou nas variáveis de ambiente do servidor) e reinicie o bot.`;
 }
 
 function serializarPendentes() {
@@ -324,7 +324,13 @@ const client = new Client({
   authStrategy: new LocalAuth(),
   puppeteer: {
     headless: true,
-    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+    executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+    ],
   },
 });
 
