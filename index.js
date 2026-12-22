@@ -1,6 +1,7 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 const express = require('express');
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
@@ -1052,8 +1053,51 @@ function limparCacheChromeParcial(cacheDir, caminhoChrome) {
   }
 }
 
+function executarComando(comando, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(comando, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk.toString()).slice(-500);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${comando} saiu com código ${code}${stderr ? `: ${stderr.trim()}` : ''}`));
+    });
+  });
+}
+
+async function extrairZipRapido(archivePath, outputDir) {
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  try {
+    console.log(`Extraindo Chrome com unzip em ${outputDir}...`);
+    await executarComando('unzip', ['-q', '-o', archivePath, '-d', outputDir]);
+    return;
+  } catch (errUnzip) {
+    console.warn(`unzip indisponível/falhou (${errUnzip.message}), tentando python3...`);
+  }
+
+  try {
+    await executarComando('python3', ['-m', 'zipfile', '-e', archivePath, outputDir]);
+    return;
+  } catch (errPy) {
+    console.warn(`python3 zipfile falhou (${errPy.message}), usando extract-zip...`);
+  }
+
+  const { unpackArchive } = require('@puppeteer/browsers/lib/cjs/fileUtil.js');
+  await unpackArchive(archivePath, outputDir);
+}
+
 async function instalarChromeAsync(caminhoChrome = null) {
-  const { Browser, detectBrowserPlatform, install, resolveBuildId } = require('@puppeteer/browsers');
+  const {
+    Browser,
+    computeExecutablePath,
+    detectBrowserPlatform,
+    install,
+    resolveBuildId,
+  } = require('@puppeteer/browsers');
   const cacheDir = path.join(__dirname, '.cache', 'puppeteer');
   fs.mkdirSync(cacheDir, { recursive: true });
 
@@ -1076,12 +1120,12 @@ async function instalarChromeAsync(caminhoChrome = null) {
   console.log(`Baixando Chrome ${buildId} (${platform}) em ${cacheDir}...`);
 
   let ultimoPercentLog = -1;
-  const instalado = await install({
+  const archivePath = await install({
     browser: Browser.CHROME,
     buildId,
     platform,
     cacheDir,
-    unpack: true,
+    unpack: false,
     downloadProgressCallback: (downloadedBytes, totalBytes) => {
       if (!totalBytes) return;
       const pct = Math.floor((downloadedBytes / totalBytes) * 100);
@@ -1092,22 +1136,45 @@ async function instalarChromeAsync(caminhoChrome = null) {
     },
   });
 
-  if (!instalado?.executablePath || !fs.existsSync(instalado.executablePath)) {
+  const executablePath = computeExecutablePath({
+    browser: Browser.CHROME,
+    buildId,
+    cacheDir,
+    platform,
+  });
+  const outputDir = path.dirname(path.dirname(executablePath));
+
+  try {
+    await extrairZipRapido(archivePath, outputDir);
+  } finally {
+    if (typeof archivePath === 'string' && fs.existsSync(archivePath)) {
+      fs.rmSync(archivePath, { force: true });
+    }
+  }
+
+  if (!fs.existsSync(executablePath)) {
     const conteudoCache = fs.existsSync(cacheDir) ? fs.readdirSync(cacheDir).join(', ') : 'vazio';
     throw new Error(
-      `Download terminou, mas executável não encontrado em: ${instalado?.executablePath || '(nulo)'} | Cache: ${conteudoCache}`,
+      `Extração terminou, mas executável não encontrado em: ${executablePath} | Cache: ${conteudoCache}`,
     );
   }
 
   if (process.platform !== 'win32') {
-    try {
-      fs.chmodSync(instalado.executablePath, 0o755);
-    } catch {
-      // ignora se não precisar alterar permissão
+    for (const bin of [
+      executablePath,
+      path.join(path.dirname(executablePath), 'chrome_crashpad_handler'),
+    ]) {
+      if (fs.existsSync(bin)) {
+        try {
+          fs.chmodSync(bin, 0o755);
+        } catch {
+          // ignora se não precisar alterar permissão
+        }
+      }
     }
   }
 
-  return instalado.executablePath;
+  return executablePath;
 }
 
 async function iniciarWhatsApp() {
