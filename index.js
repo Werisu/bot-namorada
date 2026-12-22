@@ -1033,15 +1033,34 @@ function obterCaminhoChromePuppeteer() {
   }
 }
 
+function obterCliPuppeteer() {
+  const pkgPath = require.resolve('puppeteer/package.json');
+  const pkg = require(pkgPath);
+  const binRel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.puppeteer;
+  if (!binRel) {
+    throw new Error('CLI do Puppeteer não encontrado em puppeteer/package.json.');
+  }
+  return path.join(path.dirname(pkgPath), binRel);
+}
+
 function instalarChromeAsync() {
   return new Promise((resolve, reject) => {
     const cacheDir = path.join(__dirname, '.cache', 'puppeteer');
+    fs.mkdirSync(cacheDir, { recursive: true });
+
+    let cliPath;
+    try {
+      cliPath = obterCliPuppeteer();
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
     const child = spawn(
-      'npx',
-      ['--no-install', 'puppeteer', 'browsers', 'install', 'chrome'],
+      process.execPath,
+      [cliPath, 'browsers', 'install', 'chrome'],
       {
-        stdio: 'inherit',
-        shell: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
         env: {
           ...process.env,
           PUPPETEER_CACHE_DIR: cacheDir,
@@ -1049,12 +1068,28 @@ function instalarChromeAsync() {
       },
     );
 
+    let logSaida = '';
+    const acumular = (chunk) => {
+      const texto = chunk.toString();
+      logSaida = (logSaida + texto).slice(-800);
+    };
+
+    child.stdout.on('data', (chunk) => {
+      process.stdout.write(chunk);
+      acumular(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      process.stderr.write(chunk);
+      acumular(chunk);
+    });
+
     child.on('error', reject);
     child.on('close', (code) => {
       if (code === 0) {
         resolve();
       } else {
-        reject(new Error(`Falha ao instalar Chrome automaticamente (código ${code}).`));
+        const detalhe = logSaida.trim() ? ` | Detalhe: ${logSaida.trim()}` : '';
+        reject(new Error(`Falha ao instalar Chrome automaticamente (código ${code}).${detalhe}`));
       }
     });
   });
